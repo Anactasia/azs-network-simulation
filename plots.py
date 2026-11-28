@@ -2,6 +2,7 @@
 import csv
 import os
 
+import config as C
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -14,9 +15,9 @@ def read(name):
         return list(csv.DictReader(f, delimiter=";"))
 
 
-def plot_trips():
+def plot_trips(scenario, suffix):
     """Рейсы бензовозов по дням"""
-    rows = read("trips_by_day.csv")
+    rows = [r for r in read("trips_by_day.csv") if r["сценарий"] == scenario]
     strategies = sorted({r["стратегия"] for r in rows})
     fig, axes = plt.subplots(1, len(strategies), figsize=(12, 4.5), sharey=True)
     for ax, strat in zip(axes, strategies):
@@ -33,14 +34,15 @@ def plot_trips():
         ax.set_axisbelow(True)
     axes[0].set_ylabel("число рейсов")
     axes[0].legend()
+    fig.suptitle(scenario)
     fig.tight_layout()
-    fig.savefig(os.path.join(OUT, "trips_by_day.png"), dpi=150)
+    fig.savefig(os.path.join(OUT, f"trips_by_day{suffix}.png"), dpi=150)
     plt.close(fig)
 
 
-def plot_share_and_revenue():
+def plot_share_and_revenue(scenario, suffix):
     """Доля обслуженных клиентов и выручка по группам станций"""
-    rows = read("summary.csv")
+    rows = [r for r in read("summary.csv") if r["сценарий"] == scenario]
     groups = ["АЗС", "ААЗС"]
     strategies = sorted({r["стратегия"] for r in rows})
     fig, (a1, a2) = plt.subplots(1, 2, figsize=(11, 4.5))
@@ -60,7 +62,7 @@ def plot_share_and_revenue():
     a2.set_ylim(0, max_rev * 1.15)
 
     for ax, title, yl in ((a1, "Доля обслуженных клиентов", "%"),
-                          (a2, "Выручка за 10 суток", "млн руб")):
+                          (a2, f"Выручка за {C.SIM_DAYS} суток", "млн руб")):
         ax.set_xticks([g + width / 2 for g in range(len(groups))])
         ax.set_xticklabels(groups)
         ax.set_title(title)
@@ -69,12 +71,15 @@ def plot_share_and_revenue():
         ax.set_axisbelow(True)
 
     a1.legend()
+    fig.suptitle(scenario)
     fig.tight_layout()
-    fig.savefig(os.path.join(OUT, "share_and_revenue.png"), dpi=150)
+    fig.savefig(os.path.join(OUT, f"share_and_revenue{suffix}.png"), dpi=150)
     plt.close(fig)
 
 
 if __name__ == "__main__":
-    plot_trips()
-    plot_share_and_revenue()
+    for key, scenario in C.SCENARIOS.items():
+        suffix = "" if key == "normal" else f"_{key}"
+        plot_trips(scenario, suffix)
+        plot_share_and_revenue(scenario, suffix)
     print("Графики сохранены в", OUT)
