@@ -33,11 +33,19 @@ def summarize(stations, depot):
             "share": served / total if total else 0.0,
             "lost_nofuel": sum(s.lost_nofuel for s in group),
             "lost_queue": sum(s.lost_queue for s in group),
+            "lost_litres_queue": sum(s.lost_litres_queue for s in group),
+            "lost_litres_nofuel": sum(s.lost_litres_nofuel for s in group),
+            "capped_litres": sum(s.capped_litres for s in group),
+            "unfinished": total - served - sum(s.lost_queue + s.lost_nofuel for s in group),
             "revenue": sum(s.revenue for s in group),
             "litres": sum(sum(s.litres_sold.values()) for s in group),
         }
     res["trips"] = depot.trips_by_day               # рейсы по дням
     res["trips_total"] = sum(d[2] + d[3] for d in depot.trips_by_day)
+    res["mini_visits"] = [
+        sum(s.visits_by_day[day] for s in stations if s.kind == "ААЗС") / C.N_MINI
+        for day in range(C.SIM_DAYS)
+    ]
     res["stations"] = stations
     return res
 
@@ -64,82 +72,76 @@ def group_stat(runs, kind, key):
 def main():
     os.makedirs(OUT, exist_ok=True)
     all_results = {}
+    for scenario, mode in C.SCENARIOS.items():
+        for strategy, title in C.STRATEGIES.items():
+            runs = []
+            for r in range(C.N_RUNS):
+                t0 = time.time()
+                stations, depot = run_simulation(strategy, C.BASE_SEED + r, scenario)
+                runs.append(summarize(stations, depot))
+                print(f"[{mode}, {title}] прогон {r + 1}/{C.N_RUNS}, {time.time() - t0:.1f} с")
+            all_results[mode, title] = runs
 
-    for strategy, title in C.STRATEGIES.items():
-        runs = []
-        for r in range(C.N_RUNS):
-            t0 = time.time()
-            stations, depot = run_simulation(strategy, C.BASE_SEED + r)
-            runs.append(summarize(stations, depot))
-            print(f"  [{title}] прогон {r + 1}/{C.N_RUNS} готов за {time.time() - t0:.1f} с")
-        all_results[strategy] = runs
+    write_summary(all_results)
+    write_trips(all_results)
+    write_stations(all_results)
+    print(f"CSV сохранены в {OUT}")
+    return all_results
 
-    # вывод сводных результатов в консоль
-    for strategy, title in C.STRATEGIES.items():
-        runs = all_results[strategy]
-        print("\n" + "=" * 78)
-        print(f"СТРАТЕГИЯ СНАБЖЕНИЯ: {title}  (среднее ± 95% ДИ по {C.N_RUNS} прогонам, {C.SIM_DAYS} сут.)")
-        print("=" * 78)
-        print(f"{'':6}{'клиентов':>10}{'обслужено':>11}{'доля, %':>14}"
-              f"{'нет топл.':>11}{'очередь':>9}{'выручка, млн руб':>22}")
-        for kind in ("АЗС", "ААЗС"):
-            tot, _ = group_stat(runs, kind, "total")
-            srv, _ = group_stat(runs, kind, "served")
-            sh, sh_ci = group_stat(runs, kind, "share")
-            nf, _ = group_stat(runs, kind, "lost_nofuel")
-            q, _ = group_stat(runs, kind, "lost_queue")
-            rv, rv_ci = group_stat(runs, kind, "revenue")
-            print(f"{kind:6}{tot:>10.0f}{srv:>11.0f}{sh * 100:>8.2f}±{sh_ci * 100:<5.2f}"
-                  f"{nf:>11.0f}{q:>9.0f}{rv / 1e6:>14,.1f}±{rv_ci / 1e6:<6.1f}")
 
-        tt = [r["trips_total"] for r in runs]
-        print(f"\nВсего рейсов за {C.SIM_DAYS} сут.: {mean(tt):.0f} ± {ci(tt):.0f}")
-        print("Рейсы бензовозов по дням:")
-        print(f"{'день':>5}{'2-секц.':>9}{'3-секц.':>9}{'всего':>8}")
-        for d in range(C.SIM_DAYS):
-            t2 = mean(r["trips"][d][2] for r in runs)
-            t3 = mean(r["trips"][d][3] for r in runs)
-            print(f"{d + 1:>5}{t2:>9.1f}{t3:>9.1f}{t2 + t3:>8.1f}")
-
-    # сохранение результатов в формате CSV
-    # итоги по группам станций
+def write_summary(all_results):
     with open(os.path.join(OUT, "summary.csv"), "w", newline="", encoding="utf-8-sig") as f:
         w = csv.writer(f, delimiter=";")
-        w.writerow(["стратегия", "группа", "клиентов", "обслужено", "доля_обслуженных",
-                    "доля_ДИ95", "потеряно_нет_топлива", "потеряно_очередь",
+        w.writerow(["сценарий", "стратегия", "группа", "клиентов", "обслужено", "доля_обслуженных",
+                    "доля_ДИ95", "потеряно_нет_топлива", "потеряно_очередь", "не_завершено",
+                    "потери_очередь_л", "потери_нет_топлива_л", "ограничено_лимитом_л",
                     "выручка_руб", "выручка_ДИ95_руб", "продано_литров"])
-        for strategy, title in C.STRATEGIES.items():
-            runs = all_results[strategy]
+        for (mode, title), runs in all_results.items():
             for kind in ("АЗС", "ААЗС"):
-                g = lambda k: group_stat(runs, kind, k)
-                w.writerow([title, kind, round(g("total")[0]), round(g("served")[0]),
-                            round(g("share")[0], 4), round(g("share")[1], 4),
-                            round(g("lost_nofuel")[0]), round(g("lost_queue")[0]),
-                            round(g("revenue")[0]), round(g("revenue")[1]),
-                            round(g("litres")[0])])
+                share, share_ci = group_stat(runs, kind, "share")
+                revenue, revenue_ci = group_stat(runs, kind, "revenue")
+                queue_litres = group_stat(runs, kind, "lost_litres_queue")[0]
+                fuel_litres = group_stat(runs, kind, "lost_litres_nofuel")[0]
+                counts = [round(group_stat(runs, kind, key)[0], 1)
+                          for key in ("lost_nofuel", "lost_queue", "unfinished")]
+                w.writerow([mode, title, kind, round(group_stat(runs, kind, "total")[0], 1),
+                            round(group_stat(runs, kind, "served")[0], 1),
+                            round(share, 6), round(share_ci, 6), *counts,
+                            round(queue_litres, 1), round(fuel_litres, 1),
+                            round(group_stat(runs, kind, "capped_litres")[0], 1),
+                            round(revenue), round(revenue_ci), round(group_stat(runs, kind, "litres")[0])])
+                print(f"{mode}, {title}, {kind}  {share:.1%} обслужено, "
+                      f"{revenue / 1e6:.1f} млн руб., потери {queue_litres:.0f} л из-за очереди "
+                      f"и {fuel_litres:.0f} л из-за отсутствия топлива")
 
-    # статистика рейсов бензовозов по дням
+
+def write_trips(all_results):
     with open(os.path.join(OUT, "trips_by_day.csv"), "w", newline="", encoding="utf-8-sig") as f:
         w = csv.writer(f, delimiter=";")
-        w.writerow(["стратегия", "день", "рейсов_2_секц", "рейсов_3_секц", "всего"])
-        for strategy, title in C.STRATEGIES.items():
-            runs = all_results[strategy]
+        w.writerow(["сценарий", "стратегия", "день", "рейсов_2_секц", "рейсов_3_секц", "всего",
+                    "визитов_на_одну_ААЗС"])
+        for (mode, title), runs in all_results.items():
             for d in range(C.SIM_DAYS):
                 t2 = mean(r["trips"][d][2] for r in runs)
                 t3 = mean(r["trips"][d][3] for r in runs)
-                w.writerow([title, d + 1, round(t2, 1), round(t3, 1), round(t2 + t3, 1)])
+                visits = mean(r["mini_visits"][d] for r in runs)
+                w.writerow([mode, title, d + 1, round(t2, 1), round(t3, 1), round(t2 + t3, 1),
+                            round(visits, 2)])
 
-    # детальная статистика по отдельным станциям
+
+def write_stations(all_results):
     with open(os.path.join(OUT, "stations.csv"), "w", newline="", encoding="utf-8-sig") as f:
         w = csv.writer(f, delimiter=";")
-        w.writerow(["стратегия", "станция", "клиентов", "обслужено", "доля", "выручка_руб"])
-        for strategy, title in C.STRATEGIES.items():
-            for s in all_results[strategy][0]["stations"]:
+        w.writerow(["сценарий", "стратегия", "станция", "клиентов", "обслужено", "доля", "выручка_руб",
+                    "потеряно_очередь", "потеряно_нет_топлива", "потери_очередь_л",
+                    "потери_нет_топлива_л", "ограничено_лимитом_л", "визитов_бензовоза"])
+        for (mode, title), runs in all_results.items():
+            for s in runs[0]["stations"]:
                 share = s.served / s.total if s.total else 0
-                w.writerow([title, s.name, s.total, s.served, round(share, 4), round(s.revenue)])
-
-    print(f"\nCSV сохранены в: {OUT}")
-    return all_results
+                w.writerow([mode, title, s.name, s.total, s.served, round(share, 6), round(s.revenue),
+                            s.lost_queue, s.lost_nofuel, round(s.lost_litres_queue, 1),
+                            round(s.lost_litres_nofuel, 1), round(s.capped_litres, 1),
+                            sum(s.visits_by_day)])
 
 
 if __name__ == "__main__":
